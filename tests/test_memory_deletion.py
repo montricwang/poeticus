@@ -1,178 +1,182 @@
-"""Provenance cleanup must not remove another reader's memories."""
+"""验证删除、旧记录兼容和有效画像的边界，不依赖模型及用户存储。"""
 
+import json
+from datetime import datetime, timezone
 from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
+from pydantic import ValidationError
 
-from backend import config
-from backend.memory import user_memory
-
-
-class FakeMemory:
-    def __init__(self):
-        self.records = {
-            "a1": {"id": "a1", "memory": "苏轼偏好", "metadata": {"conversation_id": "conv-A"}, "user_id": "A"},
-            "a2": {"id": "a2", "memory": "另一段", "metadata": {"conversation_id": "conv-B"}, "user_id": "A"},
-            "b1": {"id": "b1", "memory": "别人的", "metadata": {"conversation_id": "conv-A"}, "user_id": "B"},
-        }
-
-    def get_all(self, *, filters, top_k):
-        assert top_k in (100, 1000)
-        user = filters["user_id"]
-        return {"results": [dict(e) for e in self.records.values() if e["user_id"] == user][:top_k]}
-
-    def get(self, memory_id):
-        return dict(self.records[memory_id]) if memory_id in self.records else None
-
-    def update(self, memory_id, *, text, metadata):
-        self.records[memory_id]["memory"] = text
-        self.records[memory_id]["metadata"].update(metadata)
-
-    def delete(self, memory_id):
-        del self.records[memory_id]
-
-    def search(self, question, *, filters, top_k, threshold):
-        return {"results": self.get_all(filters=filters, top_k=100)["results"][:top_k]}
+from backend.memory import inference, storage, user_memory as service
+from backend.memory.models import MemoryItem, ReaderProfile
+from backend.users import private_data as db
 
 
-def test_delete_one_conversation_preserves_other_messages_and_users(monkeypatch):
-    fake = FakeMemory()
-    monkeypatch.setattr(user_memory, "_memory", lambda: fake)
-    monkeypatch.setattr(config, "USER_MEMORY_ENABLED", True)
-    user_memory.remove_conversation_memories("A", "conv-A")
-    assert set(fake.records) == {"a2", "b1"}
+def item(user, *, corrected=False):
+    now = datetime.now(timezone.utc)
+    return dict(
+        id=str(uuid4()),
+        user_id=str(user),
+        created_at=now,
+        updated_at=now,
+        memory="喜欢李清照" if corrected else "喜欢姜夔",
+        metadata=dict(
+            source="user_correction" if corrected else "conversation",
+            conversation_id=None if corrected else str(uuid4()),
+            original_conversation_id=str(uuid4()) if corrected else None,
+            trigger_message_ids=[str(uuid4()), str(uuid4())],
+            poem_id="p",
+        ),
+    )
 
 
-def test_clear_private_memories_never_removes_other_users(monkeypatch):
-    fake = FakeMemory()
-    monkeypatch.setattr(user_memory, "_memory", lambda: fake)
-    monkeypatch.setattr(user_memory, "_has_memory_storage", lambda: True)
-    assert user_memory.delete_all_private_memories("A") == 2
-    assert set(fake.records) == {"b1"}
+def profile(source):
+    return ReaderProfile.model_validate(
+        dict(
+            classical_chinese=[],
+            literary_background=[],
+            reading_preferences=[],
+            reading_interests=[dict(content="喜欢姜夔", basis="stated", source_memory_ids=[source])],
+        )
+    )
 
 
-def test_delete_refuses_unbounded_partial_scan(monkeypatch):
-    class LimitMemory:
-        def get_all(self, **kwargs):
-            return {"results": [{"id": f"m{i}", "metadata": {}, "user_id": "A"} for i in range(1000)]}
-
-    monkeypatch.setattr(user_memory, "_memory", lambda: LimitMemory())
-    monkeypatch.setattr(config, "USER_MEMORY_ENABLED", True)
-    with pytest.raises(RuntimeError, match="limit"):
-        user_memory.remove_conversation_memories("A", "conv-A")
-
-def test_manual_correction_keeps_ownership_and_breaks_old_auto_link(monkeypatch):
-    fake = FakeMemory()
-    fake.records["a1"]["metadata"]["source_message_id"] = "msg-A"
-    monkeypatch.setattr(user_memory, "_memory", lambda: fake)
-    assert user_memory.correct_memory("B", "a1", "窃改") is None
-    assert fake.records["a1"]["memory"] == "苏轼偏好"
-    corrected = user_memory.correct_memory("A", "a1", "  更喜欢李清照  ")
-    assert corrected["memory"] == "更喜欢李清照"
-    meta = fake.records["a1"]["metadata"]
-    assert meta["source"] == "user_correction"
-    assert meta["original_conversation_id"] == "conv-A"
-    assert meta["original_source_message_id"] == "msg-A"
-    assert corrected["original_source_message_id"] == "msg-A"
-    assert meta["conversation_id"] is None
-    monkeypatch.setattr(user_memory, "_has_memory_storage", lambda: True)
-    listed = user_memory.list_private_memories("A")
-    assert listed[0]["original_source_message_id"] == "msg-A"
-    # A second manual correction must not destroy original source provenance.
-    user_memory.correct_memory("A", "a1", "现在喜欢周邦彦")
-    assert fake.records["a1"]["metadata"]["original_source_message_id"] == "msg-A"
-    monkeypatch.setattr(config, "USER_MEMORY_ENABLED", True)
-    user_memory.remove_conversation_memories("A", "conv-A")
-    assert set(fake.records) == {"a1", "a2", "b1"}
+@pytest.fixture
+def enabled(monkeypatch):
+    monkeypatch.setattr(service.config, "USER_MEMORY_ENABLED", True)
+    monkeypatch.setattr(service, "_state", lambda _: {"memory_revision": 1})
+    return uuid4()
 
 
+def test_legacy_record_readable_without_special_ranking(enabled):
+    record = MemoryItem.model_validate(item(enabled, corrected=True))
+    assert "李清照" in record.note()
+    assert "original_conversation_id" not in record.public_record()
 
 
-def test_recall_marks_manual_correction_as_authoritative(monkeypatch):
-    fake = FakeMemory()
-    fake.records["a2"]["memory"] = "自动提取：最喜欢姜夔"
-    fake.records["a1"]["memory"] = "本人更正：最喜欢李清照"
-    fake.records["a1"]["metadata"]["corrected_by_user"] = True
-    monkeypatch.setattr(user_memory, "_memory", lambda: fake)
+def test_foreign_hit_is_rejected_but_valid_profile_survives_search_failure(enabled, monkeypatch):
+    trusted = profile(uuid4())
+    monkeypatch.setattr(service, "get_profile", lambda _: trusted)
+    monkeypatch.setattr(
+        service, "_memory", lambda: SimpleNamespace(search=lambda *a, **k: {"results": [item(uuid4())]})
+    )
+    assert service.safe_context(enabled, "喜欢谁") == (trusted, [])
 
-    notes = user_memory.recall("A", "我最喜欢哪位词人？")
-    assert notes[0] == "【本人已更正的现行记忆】本人更正：最喜欢李清照"
-    assert notes[1] == "【从旧对话提取、可能过时】自动提取：最喜欢姜夔"
-    assert "别人的" not in str(notes)
+    def offline(*args, **kwargs):
+        raise TimeoutError("offline")
 
-
-def test_deleting_one_record_does_not_claim_to_forget_other_records(monkeypatch):
-    fake = FakeMemory()
-    fake.records["a1"]["memory"] = "我最喜欢姜夔"
-    fake.records["a2"]["memory"] = "我喜欢姜夔胜过其他词人"
-    monkeypatch.setattr(user_memory, "_memory", lambda: fake)
-
-    user_memory.correct_memory("A", "a1", "我最喜欢李清照")
-    assert user_memory.delete_memory("A", "a1")
-    assert user_memory.recall("A", "我最喜欢谁？") == [
-        "【从旧对话提取、可能过时】我喜欢姜夔胜过其他词人"
-    ]
-
-def test_single_memory_delete_checks_current_owner(monkeypatch):
-    fake = FakeMemory()
-    monkeypatch.setattr(user_memory, "_memory", lambda: fake)
-    assert user_memory.delete_memory("B", "a1") is False
-    assert user_memory.delete_memory("A", "a1") is True
-    assert user_memory.delete_memory("A", "a1") is False
-    assert set(fake.records) == {"a2", "b1"}
+    monkeypatch.setattr(service, "_memory", lambda: SimpleNamespace(search=offline))
+    assert service.safe_context(enabled, "喜欢谁") == (trusted, [])
 
 
-def test_queued_write_rechecks_consent_inside_mutation_lock(monkeypatch):
+def test_revocation_observed_by_waiting_worker_and_recall(enabled, monkeypatch):
     from threading import Event, Thread
-    from uuid import uuid4
 
-    from backend.users import private_data
-
-    monkeypatch.setattr(config, "USER_MEMORY_ENABLED", True)
-    state = {"allowed": True}
+    allowed = {"yes": True}
     started = Event()
     writes = []
     monkeypatch.setattr(
-        private_data, "source_allows_memory",
-        lambda *args: state["allowed"],
+        db, "claim_memory_turn", lambda *_: writes.append(True) if allowed["yes"] else None
     )
-    monkeypatch.setattr(
-        user_memory, "remember",
-        lambda *args, **kwargs: writes.append((args, kwargs)),
-    )
-    keys = [str(uuid4()) for _ in range(3)]
+    monkeypatch.setattr(service, "_state", lambda _: {} if allowed["yes"] else None)
+    monkeypatch.setattr(service, "_memory", lambda: pytest.fail("SDK must stay unloaded"))
 
     def pending():
         started.set()
-        user_memory.safe_remember(
-            keys[0], "我喜欢苏轼",
-            conversation_id=keys[1], source_message_id=keys[2],
-        )
+        service.remember_turn(enabled, uuid4(), 1)
 
-    # The clear action holds the mutation lock. The delayed task must observe
-    # the *new* consent state after it is released, not a stale decision.
-    with user_memory.memory_mutation_lock():
+    with service.memory_mutation_lock():
         thread = Thread(target=pending)
         thread.start()
         assert started.wait(2)
-        state["allowed"] = False
+        allowed["yes"] = False
     thread.join(timeout=2)
-    assert not thread.is_alive()
-    assert writes == []
+    assert not thread.is_alive() and writes == []
+    assert service.recall(enabled, "喜欢谁") == []
 
-def test_recall_rechecks_current_database_consent(monkeypatch):
-    from uuid import uuid4
 
-    from backend.users import private_data
-
-    monkeypatch.setattr(config, "USER_MEMORY_ENABLED", True)
-    user_id = str(uuid4())
-    monkeypatch.setattr(private_data, "get_memory_opt_in", lambda *_: False)
+def test_invalid_schema_capacity_or_unowned_sources_never_publish(enabled, monkeypatch):
+    raw = profile(uuid4()).model_dump()
+    with pytest.raises(ValidationError):
+        ReaderProfile.model_validate({k: v for k, v in raw.items() if k != "classical_chinese"})
+    for changes in [{"basis": "guess"}, {"source_memory_ids": []}, {"content": "  "}, {"extra": "bad"}]:
+        with pytest.raises(ValidationError):
+            ReaderProfile.model_validate(
+                {**raw, "reading_interests": [{**raw["reading_interests"][0], **changes}]}
+            )
+    with pytest.raises(ValidationError):
+        ReaderProfile.model_validate({**raw, "reading_interests": raw["reading_interests"] * 6})
+    record = item(enabled)
+    identifier = MemoryItem.model_validate(record).id
+    monkeypatch.setattr(service, "_state", lambda _: {"memory_revision": 10})
+    monkeypatch.setattr(storage, "owned_ids", lambda _: {identifier})
     monkeypatch.setattr(
-        user_memory, "recall",
-        lambda *args: pytest.fail("Memory read after consent was revoked"),
+        service, "_memory", lambda: SimpleNamespace(get_all=lambda **kw: {"results": [record]})
     )
-    assert user_memory.safe_recall(user_id, "喜欢谁") == []
-    monkeypatch.setattr(private_data, "get_memory_opt_in", lambda *_: True)
-    monkeypatch.setattr(user_memory, "recall", lambda *args: ["喜欢李清照"])
-    assert user_memory.safe_recall(user_id, "喜欢谁") == ["喜欢李清照"]
+    monkeypatch.setattr(inference, "summarize", lambda _: profile(uuid4()))
+    with pytest.raises(ValueError, match="Unknown profile source"):
+        service.refresh_profile(enabled)
+    monkeypatch.setattr(
+        service, "_memory", lambda: SimpleNamespace(get_all=lambda **kw: {"results": []})
+    )
+    with pytest.raises(RuntimeError, match="Incomplete"):
+        service.refresh_profile(enabled)
+    monkeypatch.setattr(storage, "owned_ids", lambda _: {uuid4() for _ in range(201)})
+    with pytest.raises(ValueError, match="limit"):
+        service.refresh_profile(enabled)
+
+
+def test_budget_stops_before_provider(enabled, monkeypatch):
+    monkeypatch.setattr(inference, "complete", lambda *_: pytest.fail("over budget"))
+    entries = [MemoryItem.model_validate({**item(enabled), "memory": "词" * 600}) for _ in range(60)]
+    with pytest.raises(ValueError, match="budget"):
+        inference.summarize(entries)
+
+
+def test_reader_evidence_is_required_before_sdk_can_store(monkeypatch):
+    model = inference.ReaderExtractor()
+    prompt = [{"role": "system", "content": "test"}]
+    token = inference.reader_text.set("我最喜欢谁？")
+    try:
+        for role, quote in [("assistant", "我最喜欢谁"), ("user", "姜夔")]:
+            raw = json.dumps(
+                {"memory": [{"text": "喜欢姜夔", "attributed_to": role, "evidence": quote}]}
+            )
+            monkeypatch.setattr(inference, "complete", lambda *_: raw)
+            assert json.loads(model.generate_response(prompt)) == {"memory": []}
+        monkeypatch.setattr(inference, "complete", lambda *_: "{}")
+        with pytest.raises(ValueError):
+            model.generate_response(prompt)
+    finally:
+        inference.reader_text.reset(token)
+
+
+@pytest.mark.parametrize("question", ["我最喜欢的词人是谁", "我喜欢姜夔吗？", "你是不是记得我喜欢谁"])
+def test_question_cannot_confirm_a_guess_even_if_model_cites_it(question, monkeypatch):
+    raw = json.dumps({"memory": [{"text": "喜欢姜夔", "attributed_to": "user", "evidence": question}]})
+    monkeypatch.setattr(inference, "complete", lambda *_: raw)
+    token = inference.reader_text.set(question)
+    try:
+        result = inference.ReaderExtractor().generate_response([{"content": "test"}])
+        assert not json.loads(result)["memory"]
+    finally:
+        inference.reader_text.reset(token)
+
+
+def test_mixed_question_retains_evidence_and_discards_assistant_guess(monkeypatch):
+    raw = json.dumps(
+        {
+            "memory": [
+                {"text": "喜欢章法分析", "attributed_to": "user", "evidence": "我喜欢章法分析"},
+                {"text": "喜欢姜夔", "attributed_to": "user", "evidence": "姜夔"},
+            ]
+        }
+    )
+    monkeypatch.setattr(inference, "complete", lambda *_: raw)
+    token = inference.reader_text.set("我喜欢章法分析，你还记得我最喜欢谁吗？")
+    try:
+        result = inference.ReaderExtractor().generate_response([{"content": "test"}])
+        assert json.loads(result)["memory"] == [{"text": "喜欢章法分析", "attributed_to": "user"}]
+    finally:
+        inference.reader_text.reset(token)

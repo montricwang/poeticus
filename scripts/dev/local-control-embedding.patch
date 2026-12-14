@@ -1,0 +1,71 @@
+--- a/supervisor.py
++++ b/supervisor.py
+@@ -4,0 +5 @@
++import http.client
+@@ -18,0 +20,17 @@
++
++
++def embedding_health(port):
++    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=0.8)
++    try:
++        conn.request("GET", "/health")
++        response = conn.getresponse()
++        body = json.loads(response.read(4096))
++        if response.status == 200 and isinstance(body, dict) and body.get("status") == "ok":
++            return "就绪" if body.get("embedding") == "Qwen3-Embedding-0.6B-7c0e29cfcdf2" else "未加载"
++    except (OSError, ValueError, http.client.HTTPException):
++        pass
++    finally:
++        conn.close()
++    return "不可用"
++
++
+@@ -55 +73 @@
+-    Service("retrieval", "Retrieval", "WSL2 · RAG", 8787),
++    Service("retrieval", "Retrieval + Embedding", "WSL2 · RAG", 8787),
+@@ -413,0 +432,3 @@
++        if key == "retrieval":
++            result["embedding"] = embedding_health(result["port"]) if reachable else "离线"
++            result["environment"] += " · Embedding " + result["embedding"]
+--- /dev/null
++++ b/tests/test_embedding.py
+@@ -0,0 +1,39 @@
++import socket
++import sys
++import tempfile
++import time
++import unittest
++from pathlib import Path
++from unittest.mock import Mock
++from supervisor import Supervisor
++
++
++class EmbeddingServiceTest(unittest.TestCase):
++    def test_shared_lifecycle(self):
++        with tempfile.TemporaryDirectory() as directory:
++            manager = Supervisor(state_dir=Path(directory))
++            with socket.socket() as sock:
++                sock.bind(("127.0.0.1", 0))
++                port = sock.getsockname()[1]
++            manager._port = Mock(return_value=port)
++            manager.is_wsl = Mock(return_value=False)
++            manager.launch_settings = Mock(return_value={"working_directory": directory})
++            Path(directory, "health").write_text('{"status":"ok","embedding":"Qwen3-Embedding-0.6B-7c0e29cfcdf2"}')
++            manager._build_command = Mock(return_value=[sys.executable, "-m", "http.server", str(port),
++                                                        "--bind", "127.0.0.1", "--directory", directory])
++            key = "retrieval"
++            self.assertEqual(manager.status(key)["embedding"], "离线")
++            try:
++                manager.start(key)
++                for _ in range(50):
++                    if manager.status(key)["embedding"] == "就绪":
++                        break
++                    time.sleep(0.1)
++                self.assertEqual(manager.status(key)["embedding"], "就绪")
++                manager.start(key)
++                manager._build_command.assert_called_once()
++                Path(directory, "health").write_text('{"status":"ok"}')
++                self.assertEqual(manager.status(key)["embedding"], "未加载")
++            finally:
++                manager.stop(key)
++            self.assertEqual(manager.status(key)["embedding"], "离线")

@@ -49,7 +49,10 @@ def extract_referenced_images(
         filename = PurePosixPath(image_path).name
         output_path = output_dir / filename
 
-        output_path.write_bytes(image_item.get_content())
+        content = image_item.get_content()
+        if isinstance(content, str):
+            raise TypeError(f"EPUB 图片应为二进制内容，实际为文本 {image_path}")
+        output_path.write_bytes(content)
         extracted.add(image_path)
 
         print(f"提取：{filename}")

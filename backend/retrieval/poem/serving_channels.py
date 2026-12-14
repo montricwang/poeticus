@@ -68,11 +68,20 @@ class QwenQueryEncoder:
         self._model = SentenceTransformer(
             str(model_path), local_files_only=True, device=device
         )
+        self.model_name = model_path.name
         self.dimension = dimension
         self.device = str(self._model.device)
         self._cache_size = cache_size
         self._cache: OrderedDict[str, NDArray[np.float32]] = OrderedDict()
         self._lock = threading.Lock()
+
+    def encode_private(self, texts: list[str], role: str):
+        """与检索共享模型锁，不把私人文本放进查询缓存。"""
+        with self._lock:
+            return self._model.encode(
+                texts, prompt_name=role, normalize_embeddings=True,
+                convert_to_numpy=True, show_progress_bar=False, batch_size=4,
+            ).tolist()
 
     def clear_cache(self) -> None:
         with self._lock:

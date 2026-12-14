@@ -1,12 +1,13 @@
 """Minimal signed-in identity endpoint; public reading stays unauthenticated."""
 
-from fastapi import APIRouter, Request, Response
-from pydantic import BaseModel
+from fastapi import APIRouter, HTTPException, Request, Response
+from pydantic import BaseModel, StrictBool
 
 from backend import config
 from backend.auth.clerk import AuthenticatedClerkUser
 from backend.users.repository import get_or_create_user
 from backend.users.private_data import get_memory_opt_in, set_memory_opt_in
+from backend.memory import storage
 from backend.memory.user_memory import memory_mutation_lock
 
 router = APIRouter()
@@ -37,7 +38,7 @@ def register_session(
     }
 
 class MemoryPreference(BaseModel):
-    enabled: bool
+    enabled: StrictBool
 
 
 @router.put("/api/auth/memory-preference")
@@ -49,4 +50,11 @@ def update_memory_preference(
     response.headers["Cache-Control"] = "no-store"
     user_id = get_or_create_user(clerk_id)
     with memory_mutation_lock():
+        # 重新授权时切断上一次授权期间的 SDK 近期对话，不回填此前的提问。
+        if preference.enabled and not get_memory_opt_in(user_id):
+            try:
+                storage.discard_unpublished(user_id)
+                storage.clear_history(user_id, [], None)
+            except Exception:
+                raise HTTPException(status_code=503, detail="记忆存储不可用，未开启记忆") from None
         return {"memory_opt_in": set_memory_opt_in(user_id, preference.enabled)}

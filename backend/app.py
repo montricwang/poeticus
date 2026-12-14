@@ -2,6 +2,7 @@
 import os
 from pathlib import Path
 from fastapi import FastAPI
+from backend.memory.jobs import lifespan
 from fastapi.staticfiles import StaticFiles
 from backend.api.analysis import router as analysis_router
 from backend.api.auth import router as auth_router
@@ -12,8 +13,9 @@ from backend.corpus.router import router as corpus_router
 
 
 app = FastAPI(
+    lifespan=lifespan,
     title="Poeticus",
-    version=os.getenv("POETICUS_VERSION", "0.6.0-dev"),
+    version=os.getenv("POETICUS_VERSION", "0.9.0-dev"),
 )
 app.include_router(corpus_router)
 app.include_router(service_router)

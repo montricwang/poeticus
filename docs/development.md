@@ -262,7 +262,7 @@ git config --local core.hooksPath .githooks
 
 **Squash 合并须显式设置英文 `type: subject` 或 `type(scope): subject`**，不能让 GitHub 自动把中文 PR 标题变成合并提交信息。例如：`gh pr merge <PR编号> --squash --subject "feat(retrieval): improve poem search" --body "Improve search scoring and tests."`。AI 调用 GitHub API 合并时也必须显式传入英文 `commit_title` 和 `commit_message`。只有 GitHub Ruleset 的 commit metadata 限制能在合并前约束最终提交标题；仅凭 PR 检查不能保证 Squash 时不会填错。
 
-这项约定的跨项目来源是 [《教学与开发协作手册》Git 协作章节](https://github.com/montricwang/chatgpt-vault/blob/main/GPT%20%E7%BA%A6%E6%9D%9F/%E6%95%99%E5%AD%A6%E4%B8%8E%E5%BC%80%E5%8F%91%E5%8D%8F%E4%BD%9C%E6%89%8B%E5%86%8C.md)，项目执行入口以本节为准；无需让其他项目继承 Poeticus 的特例。
+这项约定的跨项目来源是 [《教学与开发协作手册》Git 协作章节](https://github.com/montricwang/chatgpt-vault/blob/main/AI%20%E5%8D%8F%E4%BD%9C%E8%A7%84%E8%8C%83/%E5%BC%80%E5%8F%91%E5%8D%8F%E4%BD%9C%E8%A7%84%E8%8C%83/%E6%95%99%E5%AD%A6%E4%B8%8E%E5%BC%80%E5%8F%91%E5%8D%8F%E4%BD%9C%E6%89%8B%E5%86%8C.md)，项目执行入口以本节为准；无需让其他项目继承 Poeticus 的特例。
 
 ## 7. 工程决策的记录边界
 
@@ -359,7 +359,7 @@ python -m scripts.retrieval.run_serving --device cpu \
 - **父任务不是永久目录**：Roadmap/文档持续保存「阅读、语料、Critic」等长期领域；父 Issue 只承担可结束的阶段目标。收尾时先把稳定结论迁移到现有权威文档，再清理 Issue 的过时方案；已完成的子任务立即打钩/关闭，验收完成就检查是否连父任务一同关闭。不要让历史研究提案靠长期 Open 状态充当知识库。
 - **结束后的清理**：对过期部署、重复提案和已被实施的旧实验选择合适关闭原因，正文保留简短结论及新入口；无明确近期实施条件的灵感可以折叠进相关 Issue 的「未来复查」而非永远保持开放。清理不是追求最低 Issue 数量：真正独立的缺陷和实验应继续单独跟踪。
 
-AI 协作、教学节奏和阶段复盘方式统一维护在 [Vault《教学与开发协作手册》](https://github.com/montricwang/chatgpt-vault/blob/main/GPT%20%E7%BA%A6%E6%9D%9F/%E6%95%99%E5%AD%A6%E4%B8%8E%E5%BC%80%E5%8F%91%E5%8D%8F%E4%BD%9C%E6%89%8B%E5%86%8C.md)。
+AI 协作、教学节奏和阶段复盘方式统一维护在 [Vault《教学与开发协作手册》](https://github.com/montricwang/chatgpt-vault/blob/main/AI%20%E5%8D%8F%E4%BD%9C%E8%A7%84%E8%8C%83/%E5%BC%80%E5%8F%91%E5%8D%8F%E4%BD%9C%E8%A7%84%E8%8C%83/%E6%95%99%E5%AD%A6%E4%B8%8E%E5%BC%80%E5%8F%91%E5%8D%8F%E4%BD%9C%E6%89%8B%E5%86%8C.md)。
 
 ## Clerk 邮箱登录与用户身份（#349，首轮）
 
@@ -386,7 +386,7 @@ CLERK_AUTHORIZED_PARTIES=http://localhost:5174,http://127.0.0.1:5174
 
 可选 `CLERK_JWT_KEY` 为 Clerk API Keys 页面展示的 PEM 公钥，将多行转换为转义 `\\n` 后写入后端 `.env`，可实现无需联网获取 JWKS 的签名检查；开发初期省略即可，由官方 SDK 获取并缓存公钥。
 
-请按 Clerk Dashboard 中已选择的邮箱验证码或邮箱密码方式完成注册；客户端直接使用 Clerk 表单，不实现密码保存或验证码发送逻辑。
+v0.9.0 以邮箱验证码为主。登录方式和必填字段由 Clerk 实例控制，前端使用内置弹窗。开发实例若仍默认进入密码页，可点「换一种登录方式」选择邮箱验证码。开发实例的双账号自动验收、安装要求和生产配置见[发布前检查](testing/v0.9.0-preflight.md)。
 
 ### 2. 安装与运行
 
@@ -411,10 +411,10 @@ POETICUS_API_PROXY_TARGET=http://127.0.0.1:8011 npm run dev -- --host 127.0.0.1 
 浏览器访问 `http://localhost:5174`，点击右上角「登录」或「注册」，完成邮箱注册或登录，成功后出现 Clerk 头像，点击头像可以退出。浏览器从 Clerk SDK 获取 session token，放入 `Authorization: Bearer` 请求。
 
 - `GET /api/auth/me`：只验证令牌并返回 `{"clerk_user_id":"user_..."}`，不写数据库。
-- `POST /api/auth/session`：前端登录后自动调用，验证同一个令牌，再将 Clerk ID 登记到 `app_users`。返回 `{"clerk_user_id":"user_...","user_id":"UUID"}`。重复调用保留同一个 `user_id`，未知/无效令牌不得触发创建。
+- `POST /api/auth/session`：前端登录后自动调用，验证同一个令牌，再将 Clerk ID 登记到 `app_users`。返回 `clerk_user_id`、内部 UUID `user_id`、读者同意状态 `memory_opt_in` 和部署开关 `memory_available`。重复调用保留同一个 `user_id`，未知/无效令牌不得触发创建。
 - 未配置后端密钥或数据库返回 503，未登录/令牌无效返回 401，页面会显示「身份未验证」。此前启动的 8011 进程没有 `--reload`，改代码后须先停止该进程并重新启动，再刷新浏览器。
 
-`app_users` 仅保存本地 UUID、Clerk 账号 ID 与创建时间；没有保存邮箱、密码或令牌。本地数据库已于 2026-10-23 应用 `0004`—`0006` 迁移，真实 SQL 交易内验证了账号重复登记的稳定性与隔离性（测试写入已回滚）。其他数据库环境（如 Railway）必须单独迁移，不能认为本地建表等于线上建表。
+身份映射使用 `app_users` 的本地 UUID、Clerk 账号 ID 与创建时间，后续迁移另增授权、画像及任务状态；没有保存邮箱、密码或令牌。本地数据库已于 2026-10-23 应用 `0004`—`0006` 迁移，真实 SQL 交易内验证了账号重复登记的稳定性与隔离性（测试写入已回滚）。其他数据库环境（如 Railway）必须单独迁移，不能认为本地建表等于线上建表。
 
 只要未配置前端 Publishable Key，Clerk 控件完全不会显示，原有界面不变。后端始终不接收/信任任意 `user_id` JSON 或自定义 Header。PR #405 负责身份映射；其后的会话与记忆集成位于单独的后续 PR，按 #40/#45 复核。
 
@@ -427,21 +427,22 @@ Mem0 OSS 已通过独立实验验证中文记忆写入、磁盘召回与模拟�
 
 ```dotenv
 POETICUS_USER_MEMORY_ENABLED=true
-POETICUS_USER_MEMORY_MODEL_PATH=/绝对路径/Qwen3-Embedding-0.6B-7c0e29cfcdf2
+POETICUS_RETRIEVAL_URL=http://127.0.0.1:19537
+POETICUS_RETRIEVAL_TOKEN=替换为隔离服务令牌
 POETICUS_USER_MEMORY_STORAGE_DIR=/绝对路径/独立私有记忆数据目录
 ```
 
-依赖文件为 `requirements-memory.txt`。Embedding 使用本地 Qwen3-Embedding-0.6B（1024 维、区分 query/document）；Writer 使用现有 `LLM_API_KEY` 和 `LLM_BASE_URL` 的 DeepSeek API，`POETICUS_USER_MEMORY_LLM_MODEL` 默认 `deepseek-chat`。不新设外部记忆 API Key。
+依赖文件为 `requirements-memory.txt`。示例端口仅用于隔离测试。Web 经认证访问 Retrieval，复用其常驻的 Qwen3-Embedding-0.6B（1024 维、区分 query/document）；Writer 使用现有 `LLM_API_KEY` 和 `LLM_BASE_URL` 的 DeepSeek API，`POETICUS_USER_MEMORY_LLM_MODEL` 默认沿用项目的 `deepseek-flash`。不新设外部记忆 API Key。
 
-现行 API 只有在服务端写入可信身份 `request.state.authenticated_user_id`，且用户已明确同意记忆（`request.state.user_memory_opt_in is True`）后，才读取其记忆；还须存在服务端**已持久化**的 `request.state.conversation_id` 与 `request.state.persisted_user_message_id`，才会在成功回复后异步安排记忆提取。前端请求体或任意身份 Header 都不能替代这些字段。当前集成分支已将上述状态由 Clerk 验证与 PostgreSQL 会话写入提供；普通匿名用户永远不会触发私人 Memory。
+Clerk 验证后，服务端用内部用户 UUID、会话 UUID 和轮次定位双方消息。只有部署开关开启且用户明确同意后，才会读取画像、检索和提取。匿名请求不能指定记忆身份。回答和任务同时提交。失败可重试，回复成功时记忆可能尚不可见。
 
-最小存储使用独立本地 Qdrant、SQLite 历史；它适合单进程开发，不适合 Railway 多实例或公网正式部署。本地已验证来源关联、记忆查看及删除，但跨线程竞态、超大规模来源分页、批量幂等补偿与正式多实例部署仍需专项验收；Mem0 OSS 当前提取路径是追加式，新旧偏好冲突尚不能当作已自动解决。后台记忆写入属于尽力而为的处理，不保证消息成功返回后一定已写入。当前功能未完成 #45 的全部生产验收。关闭开关即可回退旧聊天行为。
+使用独立的 `POETICUS_DATABASE_URL` 和新的私有目录 `POETICUS_USER_MEMORY_STORAGE_DIR`，先应用至 `0010_memory_jobs`，确认 PostgreSQL 有 vector 扩展且允许应用建表。Mem0 首次使用时创建向量表，近期消息和历史进入该目录的 `reader-history.sqlite3`。目录与数据库必须配套保存。含旧 qdrant 的目录禁止复用，原库未迁移。关闭部署开关停止自动记忆，用户仍可管理原有记录。只在隔离单进程中运行，详见[工程设计](architecture/reader-memory.md)。
 
 ## 私人会话与记忆端到端试运行（#40、#45，集成分支）
 
 本地迁移 `0007_private_conversations.sql`、`0008_memory_cutoff.sql` 已于 2026-10-23 执行，新增 `app_conversations`、`app_messages`，在 `app_users` 上增加默认 `false` 的 `memory_opt_in` 与撤回时间戳 `memory_reset_at`。前端不再将已登录用户的**聊天正文**写进浏览器 localStorage；游客继续按原方式本地保存。登录用户在不同浏览器选择同一作品时，可读取自己最近的云端讨论。既有游客历史**不会自动上传**。
 
-用户点击右上角「记忆」开启同意后，只有同时满足 **Clerk 验证通过、服务器消息先入库、环境开关开启** 三个条件才会调用 Mem0。在成功的 AI 回复之后安排后台记忆提取（它不是同步事务，短时间内可能尚未召回）；SQL Conversation 与 Mem0 的生命周期不同。删除某段云端讨论时尽量同步删除以该段为来源的记忆，若 Mem0 可用性不足则拒绝删除 SQL 来源并返回错误。用户可逐条查看来源提问、更正或删除记忆，也可清空全部。「清除全部」同时关闭后续记忆提取，须再次明确开启；普通关闭只阻止后续读写，不自动删除记录。人工更正后的记忆不再随旧来源对话自动删除。
+登录后从右上角「记忆」授权。可查看触发问答、删除单条或清空全部。通过自然交流说明新偏好。删除记忆保留原始问答。删除云端讨论同时清理派生记忆，清理失败则保留来源。清空同时关闭授权，单独关闭则保留已发布记录。
 
 本地集成测试端口与已运行的旧站点隔离。依赖和私有密钥准备好后，可在独立工作树一键运行 **bash scripts/dev/private-memory-local.sh**（8012/5175，Ctrl+C 停止服务）。此前的私有认证环境文件仍沿用，绝不要打印或提交密钥。已存在的 `node_modules`、`.env`、`frontend/.env.local` 符号链接仅是开发机复用方式，其他开发机按 Clerk 章节单独创建。
 
@@ -474,15 +475,14 @@ npm run dev -- --host 127.0.0.1 --port 5175 --strictPort
 | `GET /api/conversations`、`GET /api/conversations/{id}` | 当前用户最近会话和私有消息 |
 | `DELETE /api/conversations/{id}` | 删除自己的会话和可追溯的衍生记忆 |
 | `GET /api/memories`、`DELETE /api/memories` | 查看来源，清空并关闭提取 |
-| `PATCH /api/memories/{id}`、`DELETE /api/memories/{id}` | 人工更正或删除本人单条记忆 |
+| `DELETE /api/memories/{id}` | 删除本人单条记忆 |
 
-**已知边界**：当前按作品恢复最近一场云端讨论，统一多场历史 UI、旧游客历史的明确授权导入、完整消息编辑/分支合并仍属于 #40/#44。已登录用户编辑既有问题会开新讨论分支，原本更早的轮次暂不复制进新分支的 SQL 存档；这不能当作完整的历史迁移。端到端单用户真实浏览器验收尚需用户亲自确认，不能以 TestClient、单元测试代替。Mem0 现用单进程本地 Qdrant 文件与 SQLite，未批准直接部署 Railway 的多实例环境。
+**已知边界**：当前按作品恢复最近一场云端讨论，统一多场历史 UI、旧游客历史的明确授权导入、完整消息编辑/分支合并仍属于 #40/#44。已登录用户编辑既有问题会开新讨论分支，原本更早的轮次暂不复制进新分支的 SQL 存档；这不能当作完整的历史迁移。端到端单用户真实浏览器验收尚需用户亲自确认，不能以 TestClient、单元测试代替。Mem0 现用 pgvector 与本地 SQLite，未批准直接部署 Railway 的多实例环境。
 
 
-### 异步写入、修订与撤回
+### 异步写入、删除与撤回
 
 - 后台 Mem0 任务真正写入前，重新检查 PostgreSQL 中**当前记忆许可、来源消息的用户归属、消息内容和撤回时间戳**；旧请求态不能替代实时授权。召回时也要再次检查当前同意状态。
-- 取消同意、手动修订、单条删除和清空都会使已排队的旧消息失效。重新开启后，只有撤回时间之后提交的新消息有资格进入记忆。
-- 单进程通过互斥锁串行化写入、修订、删除和清空，避免本地异步任务在清空后重建旧记忆。多 Worker、Railway 多实例需要额外的共享任务队列及跨进程协调，尚未实现。
-- 手动更正由用户主动确认，保留原始来源的内部审计线索，但解除原对话自动删除关联。个人更正不会被共享给 Critic Notebook。
-- 本地虚构账号的真实 Mem0 SDK 实测已覆盖更正、归属检查、来源解除、逐条删除；真实 PostgreSQL 事务测试覆盖撤回后旧消息失效。用户浏览器和生产多进程仍需另行验收。
+- 取消同意、单条删除和清空都会使已排队的旧消息失效。重新开启后，只有撤回时间之后提交的新消息有资格进入记忆。
+- 单进程通过互斥锁串行化写入、删除和清空，避免本地异步任务在清空后重建旧记忆。多 Worker、Railway 多实例需要额外的跨进程协调，尚未实现。
+- 单条删除会跳过本人此前未完成的提取。离线期间可继续聊天，队列和有效画像保存在 PostgreSQL。复跑见[测试记录](testing/reader-memory-evaluation.md)。

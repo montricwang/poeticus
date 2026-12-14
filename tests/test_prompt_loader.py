@@ -56,5 +56,9 @@ def test_agent_system_prompt_includes_full_skill_catalog_from_single_registry():
     prompt = compose_prompt("agent_decide", "output_style")
     assert all(f"- {key}：{description}" in prompt for key, description in SKILL_CATALOG.items())
     assert "优先" in prompt and "简单事实" in prompt
-    assert SKILL_TOOL["function"]["parameters"]["properties"]["skills"]["items"]["enum"] == list(SKILL_CATALOG)
-    assert "可选方法：" not in SKILL_TOOL["function"]["description"]
+    function = SKILL_TOOL["function"]
+    assert "parameters" in function and "description" in function
+    properties = function["parameters"]["properties"]
+    assert isinstance(properties, dict)
+    assert properties["skills"]["items"]["enum"] == list(SKILL_CATALOG)
+    assert "可选方法：" not in function["description"]

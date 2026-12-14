@@ -9,7 +9,9 @@
 
 import json
 import logging
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
+from contextlib import nullcontext
+from langsmith import tracing_context
 from uuid import UUID
 from typing import Literal
 
@@ -22,7 +24,8 @@ from backend.ai.graph import AgentState, graph
 from backend.auth.clerk import require_clerk_user
 from backend.users.repository import get_or_create_user
 from backend.users.private_data import begin_turn, finish_turn, get_memory_opt_in
-from backend.memory.user_memory import safe_recall, safe_remember
+from backend.memory.user_memory import safe_context
+from backend.memory.jobs import wake
 from backend.config import (
     CHAT_MAX_HISTORY_MESSAGE_CHARS,
     CHAT_MAX_HISTORY_MESSAGES,
@@ -180,28 +183,10 @@ def graph_input(request: ChatRequest) -> AgentState:
     }
 
 
-def _trusted_memory_scope(http_request: Request) -> tuple[str | None, str | None, str | None]:
-    """Only server authentication and persisted-message middleware may set these.
-
-    No client request JSON, custom header or cookie is trusted as a user ID.
-    Current public routes set none of these fields, so Memory stays disabled.
-    """
-    state = http_request.state
-    if getattr(state, "user_memory_opt_in", False) is not True:
-        return None, None, None
-
-    def _identifier(name: str) -> str | None:
-        value = getattr(state, name, None)
-        return value if isinstance(value, str) and value.strip() else None
-
-    return (
-        _identifier("authenticated_user_id"),
-        _identifier("conversation_id"),
-        _identifier("persisted_user_message_id"),
-    )
+PrivateTurn = tuple[UUID, UUID, int]
 
 
-def _prepare_private_turn(request: ChatRequest, http_request: Request) -> tuple[UUID, UUID, int] | None:
+def _prepare_private_turn(request: ChatRequest, http_request: Request) -> PrivateTurn | None:
     """Verify the Bearer token before writing or recalling any private data."""
     if not http_request.headers.get("authorization"):
         return None  # Preserve existing public, anonymous chat behavior.
@@ -213,25 +198,49 @@ def _prepare_private_turn(request: ChatRequest, http_request: Request) -> tuple[
     if not (1 <= len(request.context.id) <= 128):
         raise HTTPException(status_code=422, detail="作品标识不合法")
     user_id = get_or_create_user(clerk_id)
-    message_id = begin_turn(
+    begin_turn(
         user_id, request.conversation_id, request.context.id,
         request.turn_number, request.question,
     )
-    # Consent is owned by the DB. A client-supplied opt-in flag is ignored.
-    http_request.state.authenticated_user_id = str(user_id)
-    http_request.state.conversation_id = str(request.conversation_id)
-    http_request.state.persisted_user_message_id = str(message_id)
-    http_request.state.user_memory_opt_in = get_memory_opt_in(user_id)
     return user_id, request.conversation_id, request.turn_number
 
 
-def _graph_input_with_memory(request: ChatRequest, trusted_user_id: str | None) -> AgentState:
+def _consented(turn: PrivateTurn) -> bool:
+    try:
+        return get_memory_opt_in(turn[0])
+    except Exception as exc:
+        logger.warning("Memory permission unavailable %s", type(exc).__name__)
+        return False
+
+
+def _graph_input_with_memory(request: ChatRequest, turn: PrivateTurn | None) -> AgentState:
     state = graph_input(request)
-    if trusted_user_id:
-        memories = safe_recall(trusted_user_id, request.question)
+    if turn and _consented(turn):
+        profile, memories = safe_context(turn[0], request.question)
+        if profile is not None:
+            state["reader_profile"] = profile
         if memories:
             state["user_memory"] = memories
     return state
+
+
+def _finish(request_turn: PrivateTurn | None, answer: str, tasks: BackgroundTasks | None) -> None:
+    """普通与流式聊天共用提交点。提取只接收定位信息，原文由后台从数据库读取。"""
+    if request_turn:
+        finish_turn(*request_turn, answer)
+        if tasks is not None and _consented(request_turn):
+            tasks.add_task(wake, *request_turn)
+
+
+def _stream_events(state: AgentState, private: bool):
+    # Starlette 可能在不同的上下文迭代同一个同步生成器，不能跨 yield 保留 tracing token。
+    events = iter(graph.stream(state, stream_mode=["custom", "updates"]))
+    while True:
+        with tracing_context(enabled=False) if private else nullcontext():
+            event = next(events, None)
+        if event is None:
+            return
+        yield event
 
 
 # ===== 3. 普通聊天接口 =====
@@ -243,26 +252,16 @@ def chat(request: ChatRequest, http_request: Request, background_tasks: Backgrou
 
     validate_chat_request(request)
     private_turn = _prepare_private_turn(request, http_request)
-    user_id, conversation_id, message_id = _trusted_memory_scope(http_request)
     try:
         # Retrieve only memories belonging to the authenticated user.
-        state = _graph_input_with_memory(request, user_id)
-        result = graph.invoke(state)
+        state = _graph_input_with_memory(request, private_turn)
+        with tracing_context(enabled=False) if private_turn else nullcontext():
+            result = graph.invoke(state)
         answer = result.get("reply")
-        if not answer:
+        if not answer or not answer.strip():
             raise RuntimeError("工作流没有返回答案")
 
-        if private_turn is not None:
-            finish_turn(*private_turn, answer)
-
-        if user_id and conversation_id and message_id:
-            background_tasks.add_task(
-                safe_remember,
-                user_id,
-                request.question,
-                conversation_id=conversation_id,
-                source_message_id=message_id,
-            )
+        _finish(private_turn, answer, background_tasks)
         return ChatResponse(answer=answer)
     except (ValueError, RuntimeError) as exc:
         raise HTTPException(
@@ -282,11 +281,8 @@ def sse(event: str, data: dict[str, object]) -> str:
 def stream_graph_reply(
     request: ChatRequest,
     *,
-    trusted_user_id: str | None = None,
-    conversation_id: str | None = None,
-    source_message_id: str | None = None,
+    private_turn: PrivateTurn | None = None,
     background_tasks: BackgroundTasks | None = None,
-    on_complete: Callable[[str], None] | None = None,
 ) -> Iterator[str]:
     """执行 LangGraph，并逐条产出可以交给 StreamingResponse 的 SSE 文本。
 
@@ -307,15 +303,12 @@ def stream_graph_reply(
     try:
         # --- 4.2 准备 Graph 的流式输入 ---
 
-        state = _graph_input_with_memory(request, trusted_user_id)
+        state = _graph_input_with_memory(request, private_turn)
         state["stream_reply"] = True
 
         # --- 4.3 处理 Graph 逐步返回的事件 ---
 
-        for mode, payload in graph.stream(
-            state,
-            stream_mode=["custom", "updates"],
-        ):
+        for mode, payload in _stream_events(state, private_turn is not None):
             if mode == "custom":
                 # custom 事件里只处理正文 token，其他自定义事件跳过。
                 if not isinstance(payload, dict) or payload.get("type") != "token":
@@ -367,22 +360,7 @@ def stream_graph_reply(
 
             yield sse("token", {"text": final_reply})
 
-        if on_complete is not None:
-            on_complete(final_reply)
-
-        if (
-            trusted_user_id
-            and conversation_id
-            and source_message_id
-            and background_tasks is not None
-        ):
-            background_tasks.add_task(
-                safe_remember,
-                trusted_user_id,
-                request.question,
-                conversation_id=conversation_id,
-                source_message_id=source_message_id,
-            )
+        _finish(private_turn, final_reply, background_tasks)
         yield sse("done", {})
 
     # 将生成过程中出现的错误转成 SSE error，供浏览器处理。
@@ -390,8 +368,8 @@ def stream_graph_reply(
         logger.warning("聊天流中断：%s", type(exc).__name__)
         yield sse("error", {"message": "生成中断，请稍后重试"})
 
-    except Exception:
-        logger.exception("聊天流发生未预期异常")
+    except Exception as exc:
+        logger.warning("聊天流发生未预期异常 %s", type(exc).__name__)
         yield sse("error", {"message": "生成过程中发生服务器错误"})
 
 
@@ -402,20 +380,13 @@ def chat_stream(request: ChatRequest, http_request: Request, background_tasks: B
     # 在响应开始前校验，确保非法请求仍以正常 HTTP 422 返回。
     validate_chat_request(request)
     private_turn = _prepare_private_turn(request, http_request)
-    user_id, conversation_id, message_id = _trusted_memory_scope(http_request)
 
     # BackgroundTasks runs after the stream completes, never before the answer.
     return StreamingResponse(
         stream_graph_reply(
             request,
-            trusted_user_id=user_id,
-            conversation_id=conversation_id,
-            source_message_id=message_id,
+            private_turn=private_turn,
             background_tasks=background_tasks,
-            on_complete=(
-                lambda reply: finish_turn(*private_turn, reply)
-                if private_turn is not None else None
-            ),
         ),
         background=background_tasks,
         media_type="text/event-stream",

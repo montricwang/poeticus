@@ -291,7 +291,10 @@ export function useChatSession({
 
   async function handleDeleteDiscussion() {
     if (!accountId || !getAuthToken || inFlightRef.current) return
-    if (!window.confirm('删除当前云端讨论及其来源记忆？此操作无法撤销。')) return
+    if (
+      !window.confirm('删除当前云端讨论和由它提取的记忆？本人更正过的记忆会保留。此操作无法撤销。')
+    )
+      return
     setHistoryError('')
     try {
       const token = await getAuthToken()

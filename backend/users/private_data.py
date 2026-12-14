@@ -12,25 +12,27 @@ from uuid import UUID, uuid4
 
 import psycopg
 from fastapi import HTTPException
-from psycopg.rows import dict_row
+from psycopg.rows import DictRow, dict_row
+
+from backend import config
 
 logger = logging.getLogger(__name__)
 
 
 @contextmanager
-def _db() -> Iterator[psycopg.Connection]:
+def _db() -> Iterator[psycopg.Connection[DictRow]]:
     dsn = os.getenv("POETICUS_DATABASE_URL", "").strip()
     if not dsn:
         raise HTTPException(status_code=503, detail="私人数据库尚未配置")
     try:
-        with psycopg.connect(dsn, connect_timeout=5, row_factory=dict_row) as conn:
+        with psycopg.Connection[DictRow].connect(dsn, connect_timeout=5, row_factory=dict_row) as conn:
             yield conn
     except psycopg.Error as exc:
         logger.warning("Private database failure: %s", type(exc).__name__)
         raise HTTPException(status_code=503, detail="私人数据库暂时不可用") from exc
 
 
-def _check_owner(conn: psycopg.Connection, user_id: UUID, conversation_id: UUID) -> dict:
+def _check_owner(conn: psycopg.Connection[DictRow], user_id: UUID, conversation_id: UUID) -> dict:
     row = conn.execute(
         "SELECT id, poem_id FROM app_conversations WHERE id=%s AND user_id=%s",
         (conversation_id, user_id),
@@ -48,61 +50,86 @@ def get_memory_opt_in(user_id: UUID) -> bool:
     return row["memory_opt_in"] is True
 
 
+def cancel_jobs(conn, user_id, conversation_id=None, answer_id=None):
+    conn.execute(
+        """UPDATE app_messages a SET memory_status='cancelled', memory_due=NULL
+           FROM app_conversations c WHERE a.conversation_id=c.id AND c.user_id=%s
+           AND a.memory_due IS NOT NULL AND (%s::uuid IS NULL OR c.id=%s)
+           AND (%s::uuid IS NULL OR a.id=%s)""",
+        (user_id, conversation_id, conversation_id, answer_id, answer_id),
+    )
+
+
 def set_memory_opt_in(user_id: UUID, enabled: bool, *, reset: bool = False) -> bool:
     """A preference transition invalidates any older pending memory extraction."""
     with _db() as conn:
         row = conn.execute(
             """
             UPDATE app_users
-            SET memory_opt_in=%s,
+            SET memory_opt_in=%(enabled)s,
+                profile_due=CASE WHEN NOT %(enabled)s THEN NULL
+                               WHEN NOT memory_opt_in THEN now() ELSE profile_due END,
+                memory_revision=memory_revision + (memory_opt_in IS DISTINCT FROM %(enabled)s OR %(reset)s)::int,
+                reader_profile=CASE WHEN memory_opt_in IS DISTINCT FROM %(enabled)s OR %(reset)s
+                                    THEN NULL ELSE reader_profile END,
                 memory_reset_at=CASE
-                  WHEN memory_opt_in IS DISTINCT FROM %s OR %s
+                  WHEN memory_opt_in IS DISTINCT FROM %(enabled)s OR %(reset)s
                   THEN clock_timestamp()
                   ELSE memory_reset_at
                 END
-            WHERE id=%s RETURNING memory_opt_in
+            WHERE id=%(user)s RETURNING memory_opt_in
             """,
-            (enabled, enabled, reset, user_id),
+            {"enabled": enabled, "reset": reset, "user": user_id},
         ).fetchone()
+        if not enabled or reset:
+            cancel_jobs(conn, user_id)
     if row is None:
         raise HTTPException(status_code=401, detail="账户不存在")
     return row["memory_opt_in"] is True
 
 
-def invalidate_pending_memory(user_id: UUID) -> None:
-    """Manual correction/deletion wins over queued extraction from old messages."""
+def advance_memory(user_id: UUID, *, pending: str | None = None) -> None:
+    """维护前先提交失效状态。若中途失败，仅同一操作重试或清空可以解除阻塞。"""
     with _db() as conn:
         row = conn.execute(
-            "UPDATE app_users SET memory_reset_at=clock_timestamp() WHERE id=%s RETURNING id",
-            (user_id,),
+            """UPDATE app_users SET memory_revision=memory_revision+1,
+                   memory_pending=%(pending)s,
+                   memory_reset_at=CASE WHEN %(pending)s::text LIKE 'delete:%%'
+                                        THEN clock_timestamp() ELSE memory_reset_at END,
+                   reader_profile=CASE WHEN %(pending)s::text IS NULL THEN reader_profile END,
+                   profile_due=now()
+               WHERE id=%(user)s AND (memory_pending IS NULL OR memory_pending=%(pending)s
+                                      OR %(pending)s='clear') RETURNING id""",
+            {"pending": pending, "user": user_id},
         ).fetchone()
+        if row and pending and (pending == "clear" or pending.startswith("delete:")):
+            cancel_jobs(conn, user_id)
+        if row and pending and pending.startswith("conversation:"):
+            cancel_jobs(conn, user_id, UUID(pending.split(":")[1]))
     if row is None:
-        raise HTTPException(status_code=401, detail="账户不存在")
+        raise RuntimeError("Unfinished reader maintenance")
 
 
-def source_allows_memory(
-    user_id: UUID,
-    conversation_id: UUID,
-    source_message_id: UUID,
-    user_text: str,
-) -> bool:
-    """Recheck consent, ownership, source presence and cutoff at write time."""
+def finish_maintenance(conn: psycopg.Connection[DictRow], user_id: UUID) -> None:
+    conn.execute("UPDATE app_users SET memory_pending=NULL WHERE id=%s", (user_id,))
+
+
+def claim_memory_turn(user_id: UUID, conversation_id: UUID, turn_number: int) -> dict | None:
+    """从同一会话取得双方原文。原提问早于撤回，或回答尚未完成时不领取。"""
     with _db() as conn:
-        row = conn.execute(
-            """
-            SELECT EXISTS (
-              SELECT 1 FROM app_users u
-              JOIN app_conversations c ON c.user_id = u.id
-              JOIN app_messages m ON m.conversation_id = c.id
-              WHERE u.id=%s AND u.memory_opt_in IS TRUE
-                AND c.id=%s AND m.id=%s
-                AND m.role='user' AND m.content=%s
-                AND (u.memory_reset_at IS NULL OR m.created_at > u.memory_reset_at)
-            ) AS allowed
-            """,
-            (user_id, conversation_id, source_message_id, user_text),
+        return conn.execute(
+            """UPDATE app_messages a SET memory_status='running',memory_attempts=a.memory_attempts+1,
+                      memory_due=clock_timestamp()+interval '3 minutes'
+               FROM app_users u JOIN app_conversations c ON c.user_id=u.id
+               JOIN app_messages q ON q.conversation_id=c.id
+               WHERE u.id=%s AND u.memory_opt_in AND u.memory_pending IS NULL AND c.id=%s AND q.turn_number=%s
+                 AND q.role='user' AND a.role='assistant' AND a.memory_due<=clock_timestamp()
+                 AND a.conversation_id=c.id AND a.turn_number=q.turn_number
+                 AND (u.memory_reset_at IS NULL OR q.created_at > u.memory_reset_at)
+               RETURNING q.created_at, a.memory_attempts, c.poem_id, q.id AS question_id, a.id AS answer_id,
+                         q.content AS question, a.content AS answer""",
+            (user_id, conversation_id, turn_number),
         ).fetchone()
-    return bool(row and row["allowed"])
 
 
 def begin_turn(
@@ -152,13 +179,28 @@ def finish_turn(user_id: UUID, conversation_id: UUID, turn_number: int, answer: 
     """Persist a completed assistant reply before reporting SSE done."""
     with _db() as conn:
         _check_owner(conn, user_id, conversation_id)
-        conn.execute(
-            """INSERT INTO app_messages (id, conversation_id, turn_number, role, content)
-               VALUES (%s, %s, %s, 'assistant', %s)
+        # 与同意变更串行。旧回复重放不能补登记任务。
+        eligible = conn.execute(
+            """SELECT u.memory_opt_in AND (u.memory_reset_at IS NULL OR q.created_at>u.memory_reset_at) AS ok
+               FROM app_users u JOIN app_messages q ON q.conversation_id=%s
+               WHERE u.id=%s AND q.turn_number=%s AND q.role='user' FOR UPDATE OF u""",
+            (conversation_id, user_id, turn_number),
+        ).fetchone()
+        if not eligible:
+            raise HTTPException(409, "缺少原始问题")
+        enqueue = config.USER_MEMORY_ENABLED and eligible["ok"]
+        saved = conn.execute(
+            """INSERT INTO app_messages (id, conversation_id, turn_number, role, content,
+                       memory_status,memory_due)
+               VALUES (%s, %s, %s, 'assistant', %s, %s, CASE WHEN %s THEN clock_timestamp() END)
                ON CONFLICT (conversation_id, turn_number, role)
-               DO UPDATE SET content=EXCLUDED.content""",
-            (uuid4(), conversation_id, turn_number, answer),
-        )
+               DO UPDATE SET content=EXCLUDED.content
+               WHERE (app_messages.memory_status IS NULL AND NOT app_messages.memory_attempted) OR app_messages.content=EXCLUDED.content
+               RETURNING id""",
+            (uuid4(), conversation_id, turn_number, answer, "pending" if enqueue else None, enqueue),
+        ).fetchone()
+        if saved is None:
+            raise HTTPException(status_code=409, detail="已提取的回答不能改写，请新建讨论")
         conn.execute(
             "UPDATE app_conversations SET updated_at=now() WHERE id=%s AND user_id=%s",
             (conversation_id, user_id),

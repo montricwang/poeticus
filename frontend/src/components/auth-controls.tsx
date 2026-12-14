@@ -13,11 +13,9 @@ type VerifiedSession = {
 type UserMemory = {
   id: string
   memory: string
-  source?: string
   conversation_id?: string | null
+  trigger_message_ids: string[]
   source_message_id?: string | null
-  original_conversation_id?: string | null
-  original_source_message_id?: string | null
 }
 
 /** Keep public reading and chat available without Clerk configuration. */
@@ -27,13 +25,17 @@ export function AuthControls() {
 }
 
 function ConfiguredAuthControls() {
+  const { userId } = useAuth()
+  // 换账号时卸载旧面板，避免前一位读者的列表和迟到的来源请求进入新会话。
+  return <ReaderAuthControls key={userId} />
+}
+
+function ReaderAuthControls() {
   const { isLoaded, isSignedIn, userId, getToken } = useAuth()
   const [session, setSession] = useState<VerifiedSession | null>(null)
   const [memories, setMemories] = useState<UserMemory[] | null>(null)
   const [busy, setBusy] = useState(false)
-  const [editingId, setEditingId] = useState<string | null>(null)
   const [sourcePreview, setSourcePreview] = useState<{ id: string; content: string } | null>(null)
-  const [editText, setEditText] = useState('')
   const [error, setError] = useState('')
 
   useEffect(() => {
@@ -107,7 +109,7 @@ function ConfiguredAuthControls() {
     if (
       enabled &&
       !window.confirm(
-        '开启后，Poeticus 会从你接下来的讨论中提炼阅读偏好，并保存在私人记忆中。你可以随时关闭或清除。是否开启？',
+        '开启后，Poeticus 会使用模型从接下来的问答中提取阅读背景、偏好和共读心得，归纳私人画像用于后续回答。你可以随时关闭或清除。是否开启？',
       )
     )
       return
@@ -132,6 +134,7 @@ function ConfiguredAuthControls() {
     try {
       const response = await authorizedFetch('/api/memories', 'GET')
       const body: { memories: UserMemory[] } = await response.json()
+      setSourcePreview(null)
       setMemories(body.memories)
     } catch {
       setError('无法读取记忆，请检查服务')
@@ -147,9 +150,9 @@ function ConfiguredAuthControls() {
     try {
       const response = await authorizedFetch('/api/memories', 'DELETE')
       const result: { memory_opt_in: boolean } = await response.json()
+      setSourcePreview(null)
       setMemories([])
       setSession((previous) => previous && { ...previous, memoryOptIn: result.memory_opt_in })
-      setEditingId(null)
     } catch {
       setError('记忆未能全部删除，请重试')
     } finally {
@@ -157,32 +160,9 @@ function ConfiguredAuthControls() {
     }
   }
 
-  async function saveCorrection(memoryId: string) {
-    const nextText = editText.trim()
-    if (!nextText || nextText.length > 300 || busy) return
-    setBusy(true)
-    setError('')
-    try {
-      const response = await authorizedFetch(
-        '/api/memories/' + encodeURIComponent(memoryId),
-        'PATCH',
-        { text: nextText },
-      )
-      const corrected: UserMemory = await response.json()
-      setMemories(
-        (previous) => previous?.map((item) => (item.id === memoryId ? corrected : item)) ?? null,
-      )
-      setEditingId(null)
-    } catch {
-      setError('记忆更正失败，请重试')
-    } finally {
-      setBusy(false)
-    }
-  }
-
   async function viewSource(memory: UserMemory) {
-    const conversationId = memory.conversation_id ?? memory.original_conversation_id
-    const sourceMessageId = memory.source_message_id ?? memory.original_source_message_id
+    const conversationId = memory.conversation_id
+    const sourceMessageId = memory.source_message_id
     if (!conversationId || !sourceMessageId) return
     setBusy(true)
     setError('')
@@ -192,10 +172,12 @@ function ConfiguredAuthControls() {
         'GET',
       )
       const data: { messages: { id: string; content: string }[] } = await response.json()
-      const original = data.messages.find((message) => message.id === sourceMessageId)
+      const [question, answer] = memory.trigger_message_ids.map(
+        (id) => data.messages.find((message) => message.id === id)?.content,
+      )
       setSourcePreview({
         id: memory.id,
-        content: original?.content ?? '来源消息已不存在',
+        content: question && answer ? `读者：${question}\n助手：${answer}` : '来源消息已不存在',
       })
     } catch {
       setError('无法查阅来源讨论')
@@ -205,13 +187,13 @@ function ConfiguredAuthControls() {
   }
 
   async function deleteOne(memoryId: string) {
-    if (!window.confirm('删除这条私人记忆？')) return
+    if (!window.confirm('删除这条记忆并跳过此前所有尚未提取的交流？原始对话仍可阅读。')) return
     setBusy(true)
     setError('')
     try {
       await authorizedFetch('/api/memories/' + encodeURIComponent(memoryId), 'DELETE')
+      setSourcePreview(null)
       setMemories((previous) => previous?.filter((item) => item.id !== memoryId) ?? null)
-      setEditingId(null)
     } catch {
       setError('单条记忆删除失败')
     } finally {
@@ -262,10 +244,10 @@ function ConfiguredAuthControls() {
               开启私人长期记忆
             </label>
             {!session.memoryAvailable && (
-              <p className="mt-2 text-muted-foreground">本地记忆服务尚未启用</p>
+              <p className="mt-2 text-muted-foreground">记忆服务尚未启用</p>
             )}
             <p className="mt-2 text-muted-foreground">
-              关闭后不再读取或提炼记忆；已有记录需单独删除。
+              开启后，系统会将交流内容送至模型服务提取记忆。关闭后停止使用和提取，已有记录需单独删除。
             </p>
             <div className="mt-3 flex items-center gap-3">
               <button
@@ -292,79 +274,33 @@ function ConfiguredAuthControls() {
                 ) : (
                   memories.map((item) => (
                     <li key={item.id} className="space-y-1">
-                      {editingId === item.id ? (
-                        <div className="space-y-1">
-                          <textarea
-                            aria-label="更正私人记忆"
-                            className="w-full rounded border border-border bg-background p-1"
-                            rows={3}
-                            maxLength={300}
-                            value={editText}
-                            onChange={(event) => setEditText(event.target.value)}
-                          />
-                          <div className="flex gap-3">
-                            <button
-                              type="button"
-                              className="underline"
-                              disabled={busy || !editText.trim()}
-                              onClick={() => void saveCorrection(item.id)}
-                            >
-                              保存更正
-                            </button>
-                            <button
-                              type="button"
-                              className="underline"
-                              onClick={() => setEditingId(null)}
-                            >
-                              取消
-                            </button>
-                          </div>
-                        </div>
-                      ) : (
-                        <>
-                          <p>{item.memory}</p>
-                          <p className="text-muted-foreground">
-                            {item.source === 'user_correction' ? '本人修订' : '来自阅读讨论'}
-                          </p>
-                          {((item.conversation_id && item.source_message_id) ||
-                            (item.original_conversation_id && item.original_source_message_id)) && (
-                            <button
-                              type="button"
-                              className="underline"
-                              disabled={busy}
-                              onClick={() => void viewSource(item)}
-                            >
-                              {item.source === 'user_correction' ? '查看更正前来源' : '查看来源'}
-                            </button>
-                          )}
-                          {sourcePreview?.id === item.id && (
-                            <p className="rounded bg-muted/40 p-2 text-foreground">
-                              原始提问：{sourcePreview.content}
-                            </p>
-                          )}
-                          <div className="flex gap-3">
-                            <button
-                              type="button"
-                              disabled={busy}
-                              className="underline"
-                              onClick={() => {
-                                setEditingId(item.id)
-                                setEditText(item.memory)
-                              }}
-                            >
-                              更正
-                            </button>
-                            <button
-                              type="button"
-                              disabled={busy}
-                              className="text-destructive underline"
-                              onClick={() => void deleteOne(item.id)}
-                            >
-                              删除
-                            </button>
-                          </div>
-                        </>
+                      <p>{item.memory}</p>
+                      {item.conversation_id && item.source_message_id && (
+                        <button
+                          type="button"
+                          className="underline"
+                          disabled={busy}
+                          onClick={() => void viewSource(item)}
+                        >
+                          查看来源
+                        </button>
                       )}
+                      {sourcePreview?.id === item.id && (
+                        <p className="rounded bg-muted/40 p-2 whitespace-pre-wrap text-foreground">
+                          触发提取的交流（可能参考此前讨论）{'\n'}
+                          {sourcePreview.content}
+                        </p>
+                      )}
+                      <div className="flex gap-3">
+                        <button
+                          type="button"
+                          disabled={busy}
+                          className="text-destructive underline"
+                          onClick={() => void deleteOne(item.id)}
+                        >
+                          删除
+                        </button>
+                      </div>
                     </li>
                   ))
                 )}
