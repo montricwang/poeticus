@@ -2,13 +2,24 @@
 from __future__ import annotations
 
 import hmac
+import asyncio
+from fastapi import Request
+from starlette.concurrency import run_in_threadpool
+from backend.memory.mem0_adapter import MODEL, DIMENSION
 from collections.abc import Mapping
 from typing import Annotated, Literal, Protocol
 
+from fastapi.responses import JSONResponse
 from fastapi import Depends, FastAPI, Header, HTTPException
 from pydantic import BaseModel, ConfigDict, Field
 
 from backend.retrieval.poem.serving import ServingSearchResult
+
+
+class EmbeddingRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    role: Literal["query", "document"]
+    texts: list[str] = Field(min_length=1, max_length=8)
 
 
 class CurrentPoemRequest(BaseModel):
@@ -93,15 +104,48 @@ def create_app(
     ) -> None:
         expected = f"Bearer {api_token}"
         if authorization is None or not hmac.compare_digest(
-            authorization,
-            expected,
+            authorization.encode(),
+            expected.encode(),
         ):
             raise HTTPException(status_code=401, detail="Unauthorized")
+
+    encoder = getattr(runtime, "encoder", None)
+    ready = bool(encoder and encoder.model_name == MODEL and encoder.dimension == DIMENSION)
+    busy = asyncio.Lock()
+
+    @app.post("/v1/retrieval/embeddings")
+    async def embeddings(request: Request, _: None = Depends(require_token)):
+        if encoder is None or not ready:
+            raise HTTPException(503, "Embedding unavailable")
+        if busy.locked():
+            raise HTTPException(429, "Embedding busy")
+        async with busy:
+            raw = bytearray()
+            try:
+                async with asyncio.timeout(5):
+                    async for chunk in request.stream():
+                        if len(raw) + len(chunk) > 65536:
+                            raise HTTPException(413, "Input too large")
+                        raw.extend(chunk)
+            except TimeoutError:
+                raise HTTPException(408, "Request timeout") from None
+            try:
+                body = EmbeddingRequest.model_validate_json(raw)
+                if sum(map(len, body.texts)) > 18000 or any(not x.strip() for x in body.texts):
+                    raise ValueError
+            except ValueError:
+                raise HTTPException(422, "Invalid embedding input") from None
+            try:
+                vectors = await run_in_threadpool(encoder.encode_private, body.texts, body.role)
+                return JSONResponse({"model": MODEL, "vectors": vectors}, headers={"Cache-Control":"no-store"})
+            except Exception:
+                raise HTTPException(503, "Embedding unavailable") from None
 
     @app.get("/health")
     def health() -> dict[str, str | object]:
         return {
             "status": "ok",
+            "embedding": MODEL if ready else None,
             "device": runtime.startup_profile.get("device"),
         }
 

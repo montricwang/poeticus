@@ -386,7 +386,7 @@ CLERK_AUTHORIZED_PARTIES=http://localhost:5174,http://127.0.0.1:5174
 
 可选 `CLERK_JWT_KEY` 为 Clerk API Keys 页面展示的 PEM 公钥，将多行转换为转义 `\\n` 后写入后端 `.env`，可实现无需联网获取 JWKS 的签名检查；开发初期省略即可，由官方 SDK 获取并缓存公钥。
 
-请按 Clerk Dashboard 中已选择的邮箱验证码或邮箱密码方式完成注册；客户端直接使用 Clerk 表单，不实现密码保存或验证码发送逻辑。
+v0.9.0 以邮箱验证码为主。登录方式和必填字段由 Clerk 实例控制，前端使用内置弹窗。开发实例若仍默认进入密码页，可点「换一种登录方式」选择邮箱验证码。开发实例的双账号自动验收、安装要求和生产配置见[发布前检查](testing/v0.9.0-preflight.md)。
 
 ### 2. 安装与运行
 
@@ -411,11 +411,78 @@ POETICUS_API_PROXY_TARGET=http://127.0.0.1:8011 npm run dev -- --host 127.0.0.1 
 浏览器访问 `http://localhost:5174`，点击右上角「登录」或「注册」，完成邮箱注册或登录，成功后出现 Clerk 头像，点击头像可以退出。浏览器从 Clerk SDK 获取 session token，放入 `Authorization: Bearer` 请求。
 
 - `GET /api/auth/me`：只验证令牌并返回 `{"clerk_user_id":"user_..."}`，不写数据库。
-- `POST /api/auth/session`：前端登录后自动调用，验证同一个令牌，再将 Clerk ID 登记到 `app_users`。返回 `{"clerk_user_id":"user_...","user_id":"UUID"}`。重复调用保留同一个 `user_id`，未知/无效令牌不得触发创建。
+- `POST /api/auth/session`：前端登录后自动调用，验证同一个令牌，再将 Clerk ID 登记到 `app_users`。返回 `clerk_user_id`、内部 UUID `user_id`、读者同意状态 `memory_opt_in` 和部署开关 `memory_available`。重复调用保留同一个 `user_id`，未知/无效令牌不得触发创建。
 - 未配置后端密钥或数据库返回 503，未登录/令牌无效返回 401，页面会显示「身份未验证」。此前启动的 8011 进程没有 `--reload`，改代码后须先停止该进程并重新启动，再刷新浏览器。
 
-`app_users` 仅保存本地 UUID、Clerk 账号 ID 与创建时间；没有保存邮箱、密码或令牌。本地数据库已于 2026-10-23 应用 `0004`—`0006` 迁移，真实 SQL 交易内验证了账号重复登记的稳定性与隔离性（测试写入已回滚）。其他数据库环境（如 Railway）必须单独迁移，不能认为本地建表等于线上建表。
+身份映射使用 `app_users` 的本地 UUID、Clerk 账号 ID 与创建时间，后续迁移另增授权、画像及任务状态；没有保存邮箱、密码或令牌。本地数据库已于 2026-10-23 应用 `0004`—`0006` 迁移，真实 SQL 交易内验证了账号重复登记的稳定性与隔离性（测试写入已回滚）。其他数据库环境（如 Railway）必须单独迁移，不能认为本地建表等于线上建表。
 
-只要未配置前端 Publishable Key，Clerk 控件完全不会显示，原有界面不变。后端始终不接收/信任任意 `user_id` JSON 或自定义 Header。**本轮只完成身份映射**；私人会话的拥有权查询、消息存档、Mem0 写入许可仍需各自按 #40/#45 接入。
+只要未配置前端 Publishable Key，Clerk 控件完全不会显示，原有界面不变。后端始终不接收/信任任意 `user_id` JSON 或自定义 Header。PR #405 负责身份映射；其后的会话与记忆集成位于单独的后续 PR，按 #40/#45 复核。
 
 本地 `poeticus-auth/.env` 可以做成指向 `poeticus/.env` 的符号链接（本轮已在开发机创建）；它和 `frontend/.env.local` 均受 Git 忽略。切到正式端口或公网域名时，需要相应更新 `CLERK_AUTHORIZED_PARTIES`，以及 Clerk 的生产实例凭据。
+## 用户记忆的可选接入（#45，试验阶段）
+
+Mem0 OSS 已通过独立实验验证中文记忆写入、磁盘召回与模拟用户区分。后端预留了 Mem0 用户记忆的读取和写入入口，**默认关闭**；不要因为装好了 `mem0ai` 就在公网启用。
+
+可选环境配置（仅具备服务端认证与消息存档能力的环境）：
+
+```dotenv
+POETICUS_USER_MEMORY_ENABLED=true
+POETICUS_RETRIEVAL_URL=http://127.0.0.1:19537
+POETICUS_RETRIEVAL_TOKEN=替换为隔离服务令牌
+POETICUS_USER_MEMORY_STORAGE_DIR=/绝对路径/独立私有记忆数据目录
+```
+
+依赖文件为 `requirements-memory.txt`。示例端口仅用于隔离测试。Web 经认证访问 Retrieval，复用其常驻的 Qwen3-Embedding-0.6B（1024 维、区分 query/document）；Writer 使用现有 `LLM_API_KEY` 和 `LLM_BASE_URL` 的 DeepSeek API，`POETICUS_USER_MEMORY_LLM_MODEL` 默认沿用项目的 `deepseek-flash`。不新设外部记忆 API Key。
+
+Clerk 验证后，服务端用内部用户 UUID、会话 UUID 和轮次定位双方消息。只有部署开关开启且用户明确同意后，才会读取画像、检索和提取。匿名请求不能指定记忆身份。回答和任务同时提交。失败可重试，回复成功时记忆可能尚不可见。
+
+使用独立的 `POETICUS_DATABASE_URL` 和新的私有目录 `POETICUS_USER_MEMORY_STORAGE_DIR`，先应用至 `0010_memory_jobs`，确认 PostgreSQL 有 vector 扩展且允许应用建表。Mem0 首次使用时创建向量表，近期消息和历史进入该目录的 `reader-history.sqlite3`。目录与数据库必须配套保存。含旧 qdrant 的目录禁止复用，原库未迁移。关闭部署开关停止自动记忆，用户仍可管理原有记录。只在隔离单进程中运行，详见[工程设计](architecture/reader-memory.md)。
+
+## 私人会话与记忆端到端试运行（#40、#45，集成分支）
+
+本地迁移 `0007_private_conversations.sql`、`0008_memory_cutoff.sql` 已于 2026-10-23 执行，新增 `app_conversations`、`app_messages`，在 `app_users` 上增加默认 `false` 的 `memory_opt_in` 与撤回时间戳 `memory_reset_at`。前端不再将已登录用户的**聊天正文**写进浏览器 localStorage；游客继续按原方式本地保存。登录用户在不同浏览器选择同一作品时，可读取自己最近的云端讨论。既有游客历史**不会自动上传**。
+
+登录后从右上角「记忆」授权。可查看触发问答、删除单条或清空全部。通过自然交流说明新偏好。删除记忆保留原始问答。删除云端讨论同时清理派生记忆，清理失败则保留来源。清空同时关闭授权，单独关闭则保留已发布记录。
+
+本地集成测试端口与已运行的旧站点隔离。依赖和私有密钥准备好后，可在独立工作树一键运行 **bash scripts/dev/private-memory-local.sh**（8012/5175，Ctrl+C 停止服务）。此前的私有认证环境文件仍沿用，绝不要打印或提交密钥。已存在的 `node_modules`、`.env`、`frontend/.env.local` 符号链接仅是开发机复用方式，其他开发机按 Clerk 章节单独创建。
+
+```bash
+# 首次安装；本地原有 Poeticus Python 环境已安装 mem0ai 2.2.1
+cd ~/projects/poeticus-conversations
+~/projects/poeticus/.venv/bin/python -m pip install -r requirements-auth.txt -r requirements-memory.txt
+~/projects/poeticus/.venv/bin/python -m scripts.corpus.db_import --migrate
+
+# 终端 A：独立开发后端（从当前目录启动）
+CLERK_AUTHORIZED_PARTIES=http://localhost:5175,http://127.0.0.1:5175 \
+POETICUS_USER_MEMORY_ENABLED=true \
+~/projects/poeticus/.venv/bin/python -m uvicorn backend.app:app --host 127.0.0.1 --port 8012
+
+# 终端 B：独立前端；Clerk 前端公钥位于此工作树 frontend/.env.local
+cd ~/projects/poeticus-conversations/frontend
+POETICUS_API_PROXY_TARGET=http://127.0.0.1:8012 \
+npm run dev -- --host 127.0.0.1 --port 5175 --strictPort
+```
+
+用浏览器打开 `http://localhost:5175`，依次验证登录 → 某首作品提问 → 云端会话 → 账号内开启「记忆」 → 再次提问 → 换作品问之前的阅读偏好 → 查看、清除记忆。用户关闭并重新开启另一账号时，只能看到自己的讨论和记忆。随后可使用「删除云端讨论」删除本段 Conversation；仅保存该段为来源的记忆会随之删除。
+
+后台私有接口：
+
+| 路径 | 行为 |
+| --- | --- |
+| `POST /api/auth/session` | 身份校验/幂等取得内部 UUID、记忆同意和服务可用状态 |
+| `PUT /api/auth/memory-preference` | 仅为当前认证用户更新同意开关 |
+| `POST /api/chat`、`/api/chat/stream` | 登录时先保存问题，成功后存回答、可选地提炼记忆；游客维持旧流程 |
+| `GET /api/conversations`、`GET /api/conversations/{id}` | 当前用户最近会话和私有消息 |
+| `DELETE /api/conversations/{id}` | 删除自己的会话和可追溯的衍生记忆 |
+| `GET /api/memories`、`DELETE /api/memories` | 查看来源，清空并关闭提取 |
+| `DELETE /api/memories/{id}` | 删除本人单条记忆 |
+
+**已知边界**：当前按作品恢复最近一场云端讨论，统一多场历史 UI、旧游客历史的明确授权导入、完整消息编辑/分支合并仍属于 #40/#44。已登录用户编辑既有问题会开新讨论分支，原本更早的轮次暂不复制进新分支的 SQL 存档；这不能当作完整的历史迁移。端到端单用户真实浏览器验收尚需用户亲自确认，不能以 TestClient、单元测试代替。Mem0 现用 pgvector 与本地 SQLite，未批准直接部署 Railway 的多实例环境。
+
+
+### 异步写入、删除与撤回
+
+- 后台 Mem0 任务真正写入前，重新检查 PostgreSQL 中**当前记忆许可、来源消息的用户归属、消息内容和撤回时间戳**；旧请求态不能替代实时授权。召回时也要再次检查当前同意状态。
+- 取消同意、单条删除和清空都会使已排队的旧消息失效。重新开启后，只有撤回时间之后提交的新消息有资格进入记忆。
+- 单进程通过互斥锁串行化写入、删除和清空，避免本地异步任务在清空后重建旧记忆。多 Worker、Railway 多实例需要额外的跨进程协调，尚未实现。
+- 单条删除会跳过本人此前未完成的提取。离线期间可继续聊天，队列和有效画像保存在 PostgreSQL。复跑见[测试记录](testing/reader-memory-evaluation.md)。

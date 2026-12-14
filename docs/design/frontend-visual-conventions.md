@@ -18,6 +18,7 @@ W3C [中文排版需求 CLReq](https://www.w3.org/TR/clreq/) 描述汉字竖排�
 | 领域 | 修改位置 |
 | --- | --- |
 | 明暗主题、印章中国红、圆角 | frontend/src/index.css 的 :root、.dark、@theme inline。引用竖线、链接、未读提示、错误语义色、印章与节选统一使用 --editorial-red；原色 --editorial-red-base = #AA381E，深色模式统一 75% 不透明度 |
+| 登录、注册与账号管理 | frontend/src/lib/clerk-ui.ts 统一配置 Clerk appearance 和中文文案。沿用主题、圆角与字体变量，宋体标题 20px、字重 500，标签和主按钮 14px，输入文字 16px。登录方式由实例控制 |
 | 装饰分隔线 | --editorial-divider-thickness；不代表所有边框必须使用相同厚度 |
 | 首页正文大小、字距、印章字距、作者光学校正、宽度预留 | index.css 的 .home-recommendation-layout 与 .home-featured-poem |
 | 阅读室题头、正文的字级与行高 | index.css 的 .poem-reader 提供基础参数，.poem-reader-content 覆盖阅读室专用字号与间距；首页推荐保留自身覆盖 |

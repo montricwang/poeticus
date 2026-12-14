@@ -25,7 +25,12 @@
 | **已有数字人文资源**：古籍、典故、词话、API、论文与授权 | [数字人文资源地图](digital-humanities-resources.md) / [复用验证 #184](https://github.com/montricwang/poeticus/issues/184) | 资源地图保存现有外部成果与核实状态；Issue 记录实际实验 |
 | **2026-10-21 已缩写 Issue 的研究历史怎么找回** | [Issue 原文恢复索引](archive/issue-bodies-2026-10-21/README.md) / [七类词学候选文献](research/ci-bibliography-recovered-2026-10.md) / [《词源》异文案例](research/classical-source-variants-2026-10.md) / [七词词典实验](research/lexical-resources-probes-2026-10.md) | 一次性事故恢复，非当前任务权威，旧稿不当新规格 |
 | 某天怎么做、哪些假设被推翻 | [开发日志](devlog/) | 按日期冻结，不追着现行代码改 |
+| v0.9.0 上线前还缺什么 | [发布前检查](testing/v0.9.0-preflight.md) · [说明草稿](releases/v0.9.0.md) | Clerk、Railway、隔离测试与人工操作 |
 | 某个版本发布时包含什么 | [Releases](releases/) | 按版本冻结，不追着现行代码改 |
+
+## 读者记忆（隔离验证）
+
+- 读者记忆 MVP v1.0（[#45](https://github.com/montricwang/poeticus/issues/45)）：[需求](design/reader-memory-requirements.md) · [工程设计](architecture/reader-memory.md) · [测试与评测](testing/reader-memory-evaluation.md)。
 
 ## 当前架构
 

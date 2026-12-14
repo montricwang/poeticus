@@ -36,6 +36,10 @@ Web、Agent 和阅读数据库运行在 Railway；独立的 Text Retrieval 仍�
 
 ## 2. Railway Web
 
+v0.9.0 候选版将受认证的批量编码与 Retrieval 共用模型、进程和 Tunnel。Web 仅需远程地址和令牌，SQLite 使用独立持久卷。关闭休眠，限制单副本、单 worker，迁移至 `0010_memory_jobs` 后才能启用。
+
+2026-12-14 只读复核了 Web 服务配置。下表是当前配置，拟上线的 Clerk、读者记忆、单进程与持久卷要求见 [v0.9.0 发布前检查](testing/v0.9.0-preflight.md)。
+
 | 项目 | 当前值 |
 | --- | --- |
 | Source | `montricwang/poeticus` / `main` |

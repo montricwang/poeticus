@@ -1,5 +1,6 @@
 """User mapping is scoped to verified external IDs and preserves one local UUID."""
 
+from contextlib import nullcontext
 from types import SimpleNamespace
 from uuid import UUID
 
@@ -27,11 +28,13 @@ class MemoryConnection:
         return SimpleNamespace(fetchone=lambda: (self.users[params[0]],))
 
 
-def test_registration_stable_and_two_users_isolated():
+def test_registration_stable_and_two_users_isolated(monkeypatch):
     conn = MemoryConnection()
-    first = repository._get_or_create_user(conn, "user_alice")
-    again = repository._get_or_create_user(conn, "user_alice")
-    second = repository._get_or_create_user(conn, "user_bob")
+    monkeypatch.setenv("POETICUS_DATABASE_URL", "postgresql://test.invalid/isolated")
+    monkeypatch.setattr(psycopg, "connect", lambda *args, **kwargs: nullcontext(conn))
+    first = repository.get_or_create_user("user_alice")
+    again = repository.get_or_create_user("user_alice")
+    second = repository.get_or_create_user("user_bob")
     assert isinstance(first, UUID)
     assert again == first
     assert second != first
